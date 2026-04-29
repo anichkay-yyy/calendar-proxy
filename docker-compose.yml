@@ -1,0 +1,11 @@
+services:
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:33010:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - APP_PASSWORD=${APP_PASSWORD}
+      - TARGET_CALENDAR_NAME=${TARGET_CALENDAR_NAME:-Другое}
+    restart: unless-stopped
