@@ -378,6 +378,8 @@ function EmptyState({ label }: { label: string }) {
 }
 
 export default function App() {
+  const currentPath = window.location.pathname.replace(/\/+$/, "") || "/";
+  const isAdminRoute = currentPath === "/admin";
   const [session, setSession] = useState<SessionState | null>(null);
   const [view, setView] = useState<CalendarView>("month");
   const [cursor, setCursor] = useState(() => startOfDay(new Date()));
@@ -505,16 +507,25 @@ export default function App() {
     return <LoadingScreen />;
   }
 
-  if (!session.unlocked) {
-    return <PasswordGate onUnlocked={refreshSession} />;
-  }
+  if (isAdminRoute) {
+    if (!session.unlocked) {
+      return <PasswordGate onUnlocked={refreshSession} />;
+    }
 
-  if (!session.appleConnected) {
-    return <AppleConnect onConnected={refreshSession} onLock={handleLock} />;
+    if (!session.appleConnected) {
+      return <AppleConnect onConnected={refreshSession} onLock={handleLock} />;
+    }
+
+    return (
+      <AdminPanel
+        onDisconnect={handleDisconnect}
+        onLock={handleLock}
+      />
+    );
   }
 
   function handleLock() {
-    apiRequest("/api/lock", { method: "POST" }).finally(() => {
+    apiRequest("/api/admin/lock", { method: "POST" }).finally(() => {
       setSession({
         unlocked: false,
         appleConnected: false,
@@ -528,7 +539,7 @@ export default function App() {
   }
 
   function handleDisconnect() {
-    apiRequest("/api/apple/disconnect", { method: "POST" }).finally(() => {
+    apiRequest("/api/admin/apple/disconnect", { method: "POST" }).finally(() => {
       setSession((current) =>
         current
           ? {
@@ -545,6 +556,11 @@ export default function App() {
   }
 
   const openCreateEvent = (day = cursor, hour = 10) => {
+    if (!session.appleConnected) {
+      setEventsError("Календарь пока не подключен.");
+      return;
+    }
+
     setDraft(createDraft(day, hour));
     setDraftError("");
     setConfirming(false);
@@ -552,6 +568,11 @@ export default function App() {
   };
 
   const openCreateEventAt = (start: Date) => {
+    if (!session.appleConnected) {
+      setAvailabilityError("Календарь пока не подключен.");
+      return;
+    }
+
     setDraft(createDraftFromStart(start));
     setDraftError("");
     setConfirming(false);
@@ -838,14 +859,25 @@ export default function App() {
           <ShieldCheck size={18} />
           <span>
             <strong>Busy-only</strong>
-            <small>{eventsLoading ? "Синхронизация" : "Обновлено"}</small>
+            <small>
+              {!session.appleConnected
+                ? "Не подключено"
+                : eventsLoading
+                  ? "Синхронизация"
+                  : "Обновлено"}
+            </small>
           </span>
           <button aria-label="Обновить" type="button" onClick={() => setReloadToken((current) => current + 1)}>
             <RefreshCw size={17} />
           </button>
         </div>
 
-        <button className="primary-button" type="button" onClick={() => openCreateEvent()}>
+        <button
+          className="primary-button"
+          type="button"
+          onClick={() => openCreateEvent()}
+          disabled={!session.appleConnected}
+        >
           <Plus size={19} />
           Новое событие
         </button>
@@ -911,26 +943,31 @@ export default function App() {
               ) : (
                 !availabilityError && (
                   <EmptyState
-                    label={availabilityLoading ? "Загрузка" : "Свободных окон нет"}
+                    label={
+                      !session.appleConnected
+                        ? "Календарь не подключен"
+                        : availabilityLoading
+                          ? "Загрузка"
+                          : "Свободных окон нет"
+                    }
                   />
                 )
               )}
             </div>
           </div>
-
-          <div className="side-section auth-actions">
-            <button className="ghost-button" type="button" onClick={handleDisconnect}>
-              <X size={17} />
-              Отключить
-            </button>
-            <button className="ghost-button" type="button" onClick={handleLock}>
-              <LogOut size={17} />
-              Выйти
-            </button>
-          </div>
         </aside>
 
         <section className="main-panel">
+          {!session.appleConnected && (
+            <div className="connection-banner">
+              <AlertTriangle size={18} />
+              <span>
+                Календарь пока не подключен. Авторизация доступна на{" "}
+                <a href="/admin">/admin</a>.
+              </span>
+            </div>
+          )}
+
           <div className="calendar-toolbar">
             <div className="date-controls">
               <button aria-label="Назад" type="button" onClick={goBack}>
@@ -1133,6 +1170,42 @@ function LoadingScreen() {
   );
 }
 
+function AdminPanel({
+  onDisconnect,
+  onLock,
+}: {
+  onDisconnect: () => void;
+  onLock: () => void;
+}) {
+  return (
+    <main className="auth-page">
+      <section className="auth-card apple-card">
+        <span className="auth-icon">
+          <ShieldCheck size={24} />
+        </span>
+        <h1>Admin</h1>
+        <div className="admin-status">
+          <Check size={18} />
+          <span>Календарь подключен. Публичный экран работает без пароля.</span>
+        </div>
+        <div className="auth-button-row">
+          <a className="ghost-button link-button" href="/">
+            Открыть календарь
+          </a>
+          <button className="primary-button" type="button" onClick={onDisconnect}>
+            <X size={17} />
+            Отключить
+          </button>
+        </div>
+        <button className="ghost-button" type="button" onClick={onLock}>
+          <LogOut size={17} />
+          Выйти из admin
+        </button>
+      </section>
+    </main>
+  );
+}
+
 function PasswordGate({ onUnlocked }: { onUnlocked: () => Promise<void> }) {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -1144,7 +1217,7 @@ function PasswordGate({ onUnlocked }: { onUnlocked: () => Promise<void> }) {
     setError("");
 
     try {
-      await apiRequest("/api/unlock", {
+      await apiRequest("/api/admin/unlock", {
         method: "POST",
         body: JSON.stringify({ password }),
       });
@@ -1201,7 +1274,7 @@ function AppleConnect({
     setError("");
 
     try {
-      await apiRequest("/api/apple/connect", {
+      await apiRequest("/api/admin/apple/connect", {
         method: "POST",
         body: JSON.stringify({ appleId, appPassword, serverUrl }),
       });

@@ -8,4 +8,7 @@ services:
       - PORT=3000
       - APP_PASSWORD=${APP_PASSWORD}
       - TARGET_CALENDAR_NAME=${TARGET_CALENDAR_NAME:-Другое}
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
     restart: unless-stopped

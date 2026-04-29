@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
@@ -11,12 +12,14 @@ const port = Number(process.env.PORT ?? 5190);
 const accessPassword = process.env.APP_PASSWORD ?? "";
 const defaultCaldavUrl = "https://caldav.icloud.com/";
 const targetCalendarName = process.env.TARGET_CALENDAR_NAME ?? "Другое";
+const dataDir = process.env.DATA_DIR ?? path.join(rootDir, "data");
+const appleCredentialsPath = path.join(dataDir, "apple-credentials.json");
 const sessionCookie = "calendar_proxy_session";
 const twelveHoursMs = 12 * 60 * 60 * 1000;
 const colors = ["blue", "teal", "amber", "rose", "violet"];
 
 const unlockedSessions = new Set();
-const appleSessions = new Map();
+let appleConnection = null;
 const parser = new XMLParser({
   ignoreAttributes: false,
   removeNSPrefix: true,
@@ -34,18 +37,17 @@ app.use(express.json({ limit: "1mb" }));
 app.get("/api/session", (req, res) => {
   const sessionId = getSessionId(req);
   const unlocked = Boolean(sessionId && unlockedSessions.has(sessionId));
-  const appleSession = sessionId ? appleSessions.get(sessionId) : null;
 
   res.json({
     unlocked,
-    appleConnected: Boolean(appleSession),
+    appleConnected: Boolean(appleConnection),
     appleAccount: null,
     calendars: [],
     minimumStart: new Date(Date.now() + twelveHoursMs).toISOString(),
   });
 });
 
-app.post("/api/unlock", (req, res) => {
+app.post("/api/admin/unlock", (req, res) => {
   if (!accessPassword || req.body?.password !== accessPassword) {
     res.status(401).json({ error: "Неверный пароль доступа." });
     return;
@@ -57,22 +59,20 @@ app.post("/api/unlock", (req, res) => {
   res.json({ ok: true });
 });
 
-app.post("/api/lock", (req, res) => {
+app.post("/api/admin/lock", (req, res) => {
   const sessionId = getSessionId(req);
   if (sessionId) {
     unlockedSessions.delete(sessionId);
-    appleSessions.delete(sessionId);
   }
 
   res.setHeader("Set-Cookie", clearSessionCookie());
   res.json({ ok: true });
 });
 
-app.use("/api/apple", requireUnlocked);
+app.use("/api/admin/apple", requireUnlocked);
 
-app.post("/api/apple/connect", async (req, res) => {
+app.post("/api/admin/apple/connect", async (req, res) => {
   try {
-    const sessionId = getSessionId(req);
     const appleId = String(req.body?.appleId ?? "").trim();
     const appPassword = String(req.body?.appPassword ?? "").trim();
     const serverUrl = normalizeServerUrl(req.body?.serverUrl);
@@ -88,11 +88,12 @@ app.post("/api/apple/connect", async (req, res) => {
       serverUrl,
     });
 
-    appleSessions.set(sessionId, {
+    appleConnection = {
       appleId,
       appPassword,
       ...discovered,
-    });
+    };
+    await saveAppleCredentials({ appleId, appPassword, serverUrl });
 
     res.json({
       ok: true,
@@ -106,15 +107,15 @@ app.post("/api/apple/connect", async (req, res) => {
   }
 });
 
-app.post("/api/apple/disconnect", (req, res) => {
-  const sessionId = getSessionId(req);
-  appleSessions.delete(sessionId);
+app.post("/api/admin/apple/disconnect", async (req, res) => {
+  appleConnection = null;
+  await clearAppleCredentials();
   res.json({ ok: true });
 });
 
 app.get("/api/apple/events", async (req, res) => {
   try {
-    const appleSession = getAppleSession(req);
+    const appleSession = getAppleSession();
     const rangeStart = parseRequiredDate(req.query.start, "start");
     const rangeEnd = parseRequiredDate(req.query.end, "end");
 
@@ -136,7 +137,7 @@ app.get("/api/apple/events", async (req, res) => {
 
 app.post("/api/apple/events", async (req, res) => {
   try {
-    const appleSession = getAppleSession(req);
+    const appleSession = getAppleSession();
     const calendar = findTargetCalendar(appleSession.calendars);
 
     if (!calendar) {
@@ -209,6 +210,8 @@ if (process.env.NODE_ENV === "production") {
   app.use(vite.middlewares);
 }
 
+await restoreAppleConnection();
+
 app.listen(port, "0.0.0.0", () => {
   console.log(`Calendar Proxy listening on http://localhost:${port}`);
 });
@@ -223,17 +226,63 @@ function requireUnlocked(req, res, next) {
   next();
 }
 
-function getAppleSession(req) {
-  const sessionId = getSessionId(req);
-  const appleSession = sessionId ? appleSessions.get(sessionId) : null;
-  if (!appleSession) {
+function getAppleSession() {
+  if (!appleConnection) {
     const error = new Error("Apple Calendar не подключен.");
     error.status = 401;
     error.publicMessage = "Apple Calendar не подключен.";
     throw error;
   }
 
-  return appleSession;
+  return appleConnection;
+}
+
+async function restoreAppleConnection() {
+  try {
+    const rawCredentials = await fs.readFile(appleCredentialsPath, "utf8");
+    const credentials = JSON.parse(rawCredentials);
+    const appleId = String(credentials.appleId ?? "").trim();
+    const appPassword = String(credentials.appPassword ?? "").trim();
+    const serverUrl = normalizeServerUrl(credentials.serverUrl);
+
+    if (!appleId || !appPassword) {
+      await clearAppleCredentials();
+      return;
+    }
+
+    const discovered = await discoverCalendars({
+      appleId,
+      appPassword,
+      serverUrl,
+    });
+
+    appleConnection = {
+      appleId,
+      appPassword,
+      ...discovered,
+    };
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return;
+    }
+
+    appleConnection = null;
+    console.error(`Apple Calendar restore failed: ${error.publicMessage ?? error.message}`);
+  }
+}
+
+async function saveAppleCredentials(credentials) {
+  await fs.mkdir(dataDir, { recursive: true });
+  await fs.writeFile(
+    appleCredentialsPath,
+    `${JSON.stringify(credentials, null, 2)}\n`,
+    { mode: 0o600 },
+  );
+  await fs.chmod(appleCredentialsPath, 0o600).catch(() => {});
+}
+
+async function clearAppleCredentials() {
+  await fs.rm(appleCredentialsPath, { force: true }).catch(() => {});
 }
 
 function getSessionId(req) {
